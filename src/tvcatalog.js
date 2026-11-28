@@ -119,6 +119,10 @@ export class TvCatalog {
     this.memo = new Map();
     this.inflight = new Map();
     this.durationMisses = new Set();
+    // When each season's episode list was last walked for titles, this process
+    // only (see episodeNumbersFor). `now` is replaceable for the tests.
+    this.seasonWalks = new Map();
+    this.now = () => Date.now();
   }
 
   /**
@@ -538,9 +542,16 @@ export class TvCatalog {
    * TV.app's Now Playing record (what nowplaying.js reads for every stream)
    * names the episode and the show but numbers neither. The catalog lists
    * every episode with both, so the title is matched there. Seasons are walked
-   * newest first, and one walk usually brings its neighbours along, so the
-   * whole show is rarely more than a request or two. Matches are cached with
-   * the show entry.
+   * newest first, and the titles found are cached with the show entry.
+   *
+   * Whether a season still needs walking is decided by when this process last
+   * walked that season itself, never by what the cache holds for it. A walk of
+   * one season brings along the nearest episodes of its neighbour (season 2 of
+   * a show came back with episodes 6 to 10 of season 1), and treating those as
+   * "season 1 is known" left episodes 1 to 5 without numbers for good. The
+   * time limit also lets a season that is still airing pick up its new
+   * episode, and stops a title the catalog lacks from being looked up again
+   * on every reading.
    */
   async episodeNumbersFor(item) {
     if (!item?.isEpisode || item.season || item.episode) return null;
@@ -561,22 +572,24 @@ export class TvCatalog {
     };
     if (known()) return known();
 
-    const missKey = `${key}|title|${want}`;
-    if (this.durationMisses.has(missKey)) return null;
-
     const token = await this.tokens.get();
     if (!token) return null;
 
     const seasons = Object.keys(entry.seasonIds ?? {}).map(Number).sort((a, b) => b - a);
     entry.durations ??= {};
     for (const season of seasons) {
-      const walked = Object.values(entry.episodeTitles).some((slot) => slot.startsWith(`${season}|`));
-      if (walked) continue;
+      const walkKey = `${key}|${season}`;
+      const walkedAt = this.seasonWalks.get(walkKey);
+      if (walkedAt !== undefined && this.now() - walkedAt < SEASON_REWALK_MS) continue;
+      let failed = false;
       const found = await this.episodeDurations(entry.id, entry.seasonIds[season], token, entry.episodeTitles)
         .catch((err) => {
           log.debug(`Episode list lookup failed: ${err.message}`);
+          failed = true;
           return null;
         });
+      // A failed request is tried again after a minute, not after the hour.
+      this.seasonWalks.set(walkKey, failed ? this.now() - SEASON_REWALK_MS + 60_000 : this.now());
       for (const [at, seconds] of Object.entries(found ?? {})) {
         if (seconds > 0) entry.durations[at] = seconds;
       }
@@ -585,9 +598,7 @@ export class TvCatalog {
     this.disk[key] = entry;
     this.saveDisk();
 
-    if (known()) return known();
-    this.durationMisses.add(missKey);
-    return null;
+    return known();
   }
 
   async getJson(url) {
@@ -686,6 +697,9 @@ export function tvArtworkAt(template, size) {
  * A title reduced to what two spellings of it share: Unicode-normalized,
  * lower case, curly quotes made straight, spacing collapsed.
  */
+/** How long a walk of a season's episode list stands before it is repeated. */
+const SEASON_REWALK_MS = 60 * 60 * 1000;
+
 export function titleKey(title) {
   if (typeof title !== 'string') return '';
   return title

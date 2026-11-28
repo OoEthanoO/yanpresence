@@ -189,3 +189,44 @@ test('no numbers for a film, an episode that already has them, or a title the ca
   assert.equal(await cat.episodeNumbersFor({ ...item, name: 'Not an Episode' }), null);
   assert.equal(requested.length, after, 'a miss is remembered, not refetched every second');
 });
+
+test('episodes that rode along with another season do not count as that season walked', async () => {
+  // Season 2's list arrives with the tail of season 1, as Apple's does.
+  const { cat, requested } = catalogWithEpisodes({ s1: S1, s2: [...S2, S1[1]] });
+  const item = normalizeNowPlaying(STREAMING).item;
+  assert.deepEqual(await cat.episodeNumbersFor({ ...item, name: 'I Want My Halo Back' }), { season: 1, episode: 2 });
+  assert.deepEqual(requested, ['s2'], 'found in what season 2 brought along');
+
+  // Episode 1 was not in that tail: season 1 itself still has to be walked.
+  const first = "I'm Robbing the House on Christmas Eve While the Family's at Mass";
+  assert.deepEqual(await cat.episodeNumbersFor({ ...item, name: first }), { season: 1, episode: 1 });
+  assert.deepEqual(requested, ['s2', 's1']);
+});
+
+test('a cache that holds only part of a season is completed, not trusted', async () => {
+  const { cat, requested } = catalogWithEpisodes({ s1: S1, s2: S2 });
+  cat.memo.get('ca|12 12 12').episodeTitles = { 'i want my halo back': '1|2', 'a second season opener': '2|1' };
+  const item = normalizeNowPlaying(STREAMING).item;
+  const first = "I'm Robbing the House on Christmas Eve While the Family's at Mass";
+  assert.deepEqual(await cat.episodeNumbersFor({ ...item, name: first }), { season: 1, episode: 1 });
+  assert.ok(requested.includes('s1'));
+});
+
+test('a season is walked again after an hour, so a newly released episode is found', async () => {
+  const pages = { s1: S1, s2: S2 };
+  const { cat, requested } = catalogWithEpisodes(pages);
+  let clock = 1_000_000;
+  cat.now = () => clock;
+  const item = normalizeNowPlaying(STREAMING).item;
+  assert.equal(await cat.episodeNumbersFor({ ...item, name: 'Out This Week' }), null);
+  assert.equal(requested.length, 2);
+
+  pages.s2 = [...S2, { seasonNumber: 2, episodeNumber: 2, duration: 3000, title: 'Out This Week' }];
+  clock += 30 * 60 * 1000;
+  assert.equal(await cat.episodeNumbersFor({ ...item, name: 'Out This Week' }), null);
+  assert.equal(requested.length, 2, 'not within the hour');
+
+  clock += 31 * 60 * 1000;
+  assert.deepEqual(await cat.episodeNumbersFor({ ...item, name: 'Out This Week' }), { season: 2, episode: 2 });
+  assert.equal(requested.length, 3, 'found in the newest season, so the older one is left alone');
+});
