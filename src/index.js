@@ -62,7 +62,10 @@ export class YanPresence {
     this.flushTimer = null;
     this.clearTimer = null;
     this.hideTimer = null;
+    this.retryTimer = null;
+    this.retryDelayMs = 5000;
     this.pendingActivity = undefined;
+    this.wantedActivity = undefined;
 
     // Optional. Called with a one-line description of what is on the card, or
     // '' when nothing is. Set by the tray icon, which has a tooltip and a menu
@@ -105,6 +108,7 @@ export class YanPresence {
     clearTimeout(this.flushTimer);
     clearTimeout(this.clearTimer);
     clearTimeout(this.hideTimer);
+    clearTimeout(this.retryTimer);
   }
 
   async shutdown() {
@@ -502,9 +506,11 @@ export class YanPresence {
    * straight back on between every song.
    */
   scheduleHide() {
-    // Nothing is on screen (never sent, already cleared, or a fresh Discord
-    // connection), so there is nothing to take down.
-    if (this.hideTimer || this.lastSentJson === null || this.lastSentJson === 'null') return;
+    // Only a clear Discord confirmed means nothing is on screen. `null` means
+    // "not sure": a SET_ACTIVITY that timed out may still have been applied,
+    // and treating that as an empty card left a paused song up with its bar
+    // run out to the end. Sending a clear Discord did not need costs nothing.
+    if (this.hideTimer || this.lastSentJson === 'null') return;
     // Remembered so the timer can tell "still the same paused source" from
     // "the other source started playing while we waited".
     this.pausedSource = this.pickSource();
@@ -537,6 +543,8 @@ export class YanPresence {
     // decided to show, and the tray should say so without waiting out the
     // rate limiter that only Discord needs.
     this.report(activity);
+    // What the card should say now, kept for retrying after a failed update.
+    this.wantedActivity = activity;
 
     const json = JSON.stringify(activity);
     if (json === this.lastSentJson) {
@@ -644,11 +652,33 @@ export class YanPresence {
       await this.rpc.setActivity(activity);
       this.lastSentJson = json;
       this.lastSentAt = Date.now();
+      this.retryDelayMs = 5000;
       log.debug(activity ? `Presence set: ${describe(activity)}` : 'Presence cleared');
     } catch (err) {
       log.warn(`SET_ACTIVITY failed: ${err.message}`);
       this.lastSentJson = null;
+      this.scheduleRetry();
     }
+  }
+
+  /**
+   * After a failed SET_ACTIVITY Discord may show the new card, the old one or
+   * none, and nothing else will correct it until the next track or pause. So
+   * send what the card should say again, backing off while Discord stays slow.
+   */
+  scheduleRetry() {
+    if (this.retryTimer) return;
+    const delay = this.retryDelayMs ?? 5000;
+    this.retryDelayMs = Math.min(delay * 2, 60000);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      // Something newer is already queued, or a later update got through.
+      if (this.pendingActivity !== undefined || this.lastSentJson !== null) return;
+      if (this.wantedActivity === undefined) return;
+      log.debug('Retrying the presence update');
+      this.queue(this.wantedActivity);
+    }, delay);
+    this.retryTimer.unref?.();
   }
 }
 
